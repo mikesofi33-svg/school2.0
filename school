@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(pwd)/lab-wifi-blocks-$(date +%s)"
+echo "Creating lab in: $ROOT_DIR"
+mkdir -p "$ROOT_DIR"
+cd "$ROOT_DIR"
+
+echo "Writing files..."
+
+cat > docker-compose.yml <<'YAML'
+version: '3.8'
+services:
+  target:
+    image: nginx:stable-alpine
+    container_name: lab_target
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.10
+
+  gateway:
+    image: ubuntu:24.04
+    container_name: lab_gateway
+    privileged: true
+    volumes:
+      - ./gateway-scripts:/opt/gateway-scripts:ro
+      - ./dnsmasq.conf:/etc/dnsmasq.conf:ro
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    command: ["/bin/bash","-c","/opt/gateway-scripts/entrypoint.sh"]
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.1
+    cap_add:
+      - NET_ADMIN
+
+  client:
+    image: nicolaka/netshoot:latest
+    container_name: lab_client
+    stdin_open: true
+    tty: true
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.20
+
+networks:
+  labnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+YAML
+
+mkdir -p site
+cat > site/index.html <<'HTML'
+<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Lab Target</title></head>
+  <body>
+    <h1>Lab Target Page</h1>
+    <p>Token: RESEARCH-TEST-12345</p>
+    <p>Keyword: example-block-keyword</p>
+    <p><a href="/status">Status</a></p>
+  </body>
+</html>
+HTML
+
+cat > nginx.conf <<'NGINX'
+server {
+  listen 80;
+  server_name _;
+  root /usr/share/nginx/html;
+  location / {
+    try_files $uri $uri/ =404;
+  }
+  location /status {
+    default_type application/json;
+    return 200 '{"status":"ok","time":'$time_seconds' }';
+  }
+}
+NGINX
+
+cat > dnsmasq.conf <<'DNSMASQ'
+listen-address=127.0.0.1,172.28.0.1
+bind-interfaces
+no-resolv
+server=8.8.8.8
+
+# To simulate DNS poison, uncomment the next line (or toggle with helper)
+# address=/labtarget.local/172.28.0.99
+DNSMASQ
+
+cat > squid.conf <<'SQUID'
+http_port 3128
+visible_hostname lab-squid
+acl blocked_keyword url_regex -i example-block-keyword
+http_access deny blocked_keyword
+http_access allow all
+SQUID
+
+mkdir -p gateway-scripts
+cat > gateway-scripts/entrypoint.sh <<'ENTRY'
+#!/bin/bash
+set -e
+
+apt-get update -y
+DEBIAN_FRONTEND=noninteractive apt-get install -y dnsmasq iproute2 iputils-ping squid tcpdump iptables dnsutils
+
+# Ensure dnsmasq config exists (mounted)
+if [ ! -f /etc/dnsmasq.conf ]; then
+  cp /opt/gateway-scripts/dnsmasq.conf /etc/dnsmasq.conf || true
+fi
+
+service dnsmasq restart || dnsmasq
+service squid restart || squid -N &
+
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+echo "Gateway ready. Helper scripts located in /opt/gateway-scripts"
+tail -f /dev/null
+ENTRY
+
+cat > gateway-scripts/block_ip.sh <<'BLOCK'
+#!/bin/bash
+TARGET="$1"
+iptables -I FORWARD -d "$TARGET" -j DROP || true
+iptables -I OUTPUT -d "$TARGET" -j DROP || true
+echo "DROP rules added for $TARGET"
+BLOCK
+
+cat > gateway-scripts/reject_ip.sh <<'REJECT'
+#!/bin/bash
+TARGET="$1"
+iptables -I FORWARD -d "$TARGET" -j REJECT || true
+iptables -I OUTPUT -d "$TARGET" -j REJECT || true
+echo "REJECT rules added for $TARGET"
+REJECT
+
+cat > gateway-scripts/clear_rules.sh <<'CLEAR'
+#!/bin/bash
+iptables -F
+iptables -t nat -F
+echo "iptables cleared"
+CLEAR
+
+cat > gateway-scripts/poison_dns.sh <<'POISON'
+#!/bin/bash
+grep -q "address=/labtarget.local/172.28.0.99" /etc/dnsmasq.conf || echo "address=/labtarget.local/172.28.0.99" >> /etc/dnsmasq.conf
+service dnsmasq restart || (pkill dnsmasq && dnsmasq)
+echo "DNS poison enabled for labtarget.local -> 172.28.0.99"
+POISON
+
+cat > gateway-scripts/normal_dns.sh <<'NORMAL'
+#!/bin/bash
+sed -i '/address=\/labtarget.local\/172.28.0.99/d' /etc/dnsmasq.conf
+service dnsmasq restart || (pkill dnsmasq && dnsmasq)
+echo "DNS restored to normal"
+NORMAL
+
+chmod +x gateway-scripts/*.sh
+
+echo "All files written."
+
+echo
+echo "Starting lab with docker compose..."
+docker compose up -d
+
+echo
+echo "Waiting 6 seconds for containers to initialize..."
+sleep 6
+
+echo
+echo "Status of containers:"
+docker ps --filter "name=lab_"
+
+cat > README-LAB.txt <<'README'
+Lab created at: (this directory)
+Quick usage:
+
+1) Exec into client:
+   docker exec -it lab_client bash
+
+   From inside client you can:
+     ping -c 2 172.28.0.10
+     curl -v http://172.28.0.10/
+     curl -v -H "Host: labtarget.local" http://172.28.0.10/
+     curl -v http://172.28.0.10/status
+
+2) Toggle DNS poison (on gateway):
+   docker exec -it lab_gateway /opt/gateway-scripts/poison_dns.sh
+   Check from client:
+     dig @172.28.0.1 labtarget.local +short
+
+   Restore:
+   docker exec -it lab_gateway /opt/gateway-scripts/normal_dns.sh
+
+3) Simulate IP DROP:
+   docker exec -it lab_gateway /opt/gateway-scripts/block_ip.sh 172.28.0.10
+   Test from client:
+     curl -v --connect-timeout 5 http://172.28.0.10/ || true
+   Clear:
+     docker exec -it lab_gateway /opt/gateway-scripts/clear_rules.sh
+
+4) Simulate IP REJECT:
+   docker exec -it lab_gateway /opt/gateway-scripts/reject_ip.sh 172.28.0.10
+   Test and then clear rules as above.
+
+5) Proxy filtering with Squid (from client):
+   curl -v -x http://172.28.0.1:3128 http://172.28.0.10/ -H "Host: labtarget.local"
+
+6) Capture traffic on client (pcap):
+   timeout 10 tcpdump -i any host 172.28.0.10 -w /tmp/capture.pcap
+   docker cp lab_client:/tmp/capture.pcap ./capture.pcap
+
+7) Stop and remove lab:
+   docker compose down
+
+Ethics: Only run this lab on machines and networks you own or have explicit written permission to test.
+README
+
+echo
+echo "Setup complete. Lab folder: $ROOT_DIR"
+echo "A quick README with instructions was written to: $ROOT_DIR/README-LAB.txt"
+echo
+echo "To stop and remove the lab later:"
+echo "  cd \"$ROOT_DIR\" && docker compose down"
+echo
+echo "IMPORTANT SAFETY REMINDER:"
+echo "This environment is only for controlled, lawful testing on systems you own or are authorized to test."
